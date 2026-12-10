@@ -304,6 +304,49 @@ snapping back to zero (the marginal-stability latching that motivates the `k > 1
 
 ![drop-then-recover-k1](docs/images/admission-controller/drop-then-recover-k1.png)
 
+### Keyed admission
+`KeyedAdmissionController`, in the same module, turns away whole keys instead of random calls. Use it when rejected
+calls go to a fallback rather than back to the caller, and a key (a user, a device, a tenant) should stay on one path:
+with the probabilistic controller every key loses some calls, so each key is split between the downstream and the
+fallback.
+
+```scala
+trait KeyedAdmissionController[F[_]] {
+  def allow(rank: Double): F[Boolean]
+  def record(isFailure: Boolean): F[Unit]
+  def share: F[Double]
+  def failureRatio: F[Option[Double]]
+}
+```
+
+It keeps a **share** of the key space and turns away the keys whose rank, fixed per key in `[0, 1)`
+(`KeyedAdmissionController.rankOf(key)`, or any order of your own), is below it. Once an epoch the share follows the
+failure ratio of admitted calls: above `threshold` it rises by `gain` times the ratio, at most every `spacingEpochs`
+and up to `ceiling`; above `quiet` it holds; after `quietEpochs` quiet epochs it returns `returnPerEpoch` of the key
+space an epoch.
+
+Calls turned away are **not** recorded. Turning keys away removes their calls from the ratio, so the share stops rising
+once it covers the excess, holds while the downstream recovers, and returns gradually: keys do not flap between the
+two paths, and the controller does not latch on its own rejections.
+
+```scala
+import cats.effect._
+import io.mienks.resilience.admissioncontroller.KeyedAdmissionController
+import io.mienks.resilience.admissioncontroller.KeyedAdmissionController.syntax._
+
+KeyedAdmissionController[IO](KeyedAdmissionController.Config(threshold = 0.005, quiet = 0.001, minCalls = 2000))
+  .flatMap { controller =>
+    controller.protect(KeyedAdmissionController.rankOf(deviceId))(
+      fa = callProtectedSink,
+      isFailure = _.isThrottledByBackend,
+      orElse = sendToFallback
+    )
+  }
+```
+
+The rule is pure (`KeyedAdmissionController.advance` over `KeyedAdmissionController.ratio`), so instances that share
+their counts, for example through a shared store, can run it on the sum and apply one share everywhere.
+
 ## Circuit-Breaker
 The `circuit-breaker` models a concurrent state machine used to provide stability and prevent cascading failures in
 distributed systems. 
