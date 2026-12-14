@@ -17,8 +17,8 @@ import scala.util.hashing.MurmurHash3
   * keys; and growing the share only adds keys, shrinking it only returns them.
   *
   * Once an epoch the share follows the failure ratio of the calls it admitted:
-  *   - above `threshold`, at least `spacingEpochs` after the last rise: it rises by `gain` times the ratio, applied to
-  *     the part of the key space still admitted, up to `ceiling`;
+  *   - above `threshold` in the outcomes since the last rise, at least `spacingEpochs` after it: it rises by `gain`
+  *     times the ratio, applied to the part of the key space still admitted, up to `ceiling`;
   *   - above `quiet` within the last `quietEpochs`: it holds;
   *   - otherwise it returns `returnPerEpoch` of the key space each epoch.
   *
@@ -28,9 +28,9 @@ import scala.util.hashing.MurmurHash3
   * keys from flapping between admitted and turned away, and the controller from latching on its own rejections, which a
   * probabilistic controller has to trade off through `k`.
   *
-  * The rule is pure ([[KeyedAdmissionController.advance]] over [[KeyedAdmissionController.ratio]]), so callers that
-  * aggregate counts across instances, for example in a shared store, can run the same rule on the sum and apply one
-  * share everywhere.
+  * The rule is pure ([[KeyedAdmissionController.advance]] over each epoch's [[KeyedAdmissionController.Counts]]), so
+  * callers that aggregate counts across instances, for example in a shared store, can run the same rule on the sum and
+  * apply one share everywhere.
   */
 trait KeyedAdmissionController[F[_]] {
 
@@ -116,9 +116,14 @@ object KeyedAdmissionController {
         )
       } yield ()
 
-    /** After this many epochs without a ratio the share is back to zero, whatever it was. */
+    /** Complete epochs kept for the ratio: long enough to cover the quiet period. */
+    private[admissioncontroller] def historyEpochs: Int = quietEpochs.toInt
+
+    /** After this many empty epochs the share is back to zero, whatever it was: the last outcomes leave the history,
+      * the quiet period that follows them ends, and the share returns.
+      */
     private[admissioncontroller] def epochsToReturn: Long =
-      quietEpochs + math.ceil(1.0 / returnPerEpoch).toLong + 1
+      historyEpochs + quietEpochs + math.ceil(1.0 / returnPerEpoch).toLong + 1
   }
 
   /** Admitted calls and their failures during one or more epochs. */
@@ -145,14 +150,22 @@ object KeyedAdmissionController {
       .find(_.calls >= minCalls)
       .map(c => c.failures.toDouble / c.calls.toDouble)
 
-  /** Advances the share into `epoch`, given the ratio of the epochs before it. */
-  def advance(config: Config, state: State, epoch: Long, ratio: Option[Double]): State =
-    ratio match {
-      case Some(r) if r > config.threshold && epoch - state.lastRiseEpoch >= config.spacingEpochs =>
+  /** Advances the share into `epoch`, given the complete epochs before it, newest first (`epoch - 1` first).
+    *
+    * A rise reads only the epochs since the last rise, so each rise is judged on outcomes from after the previous one,
+    * never twice on the same failures; holding reads every epoch kept.
+    */
+  def advance(config: Config, state: State, epoch: Long, newestFirst: List[Counts]): State = {
+    val sinceRise = newestFirst.take(math.min(epoch - state.lastRiseEpoch, newestFirst.size.toLong).toInt)
+    val riseRatio = ratio(sinceRise, config.minCalls)
+    val holdRatio = ratio(newestFirst, config.minCalls)
+    val spacedOut = epoch - state.lastRiseEpoch >= config.spacingEpochs
+    (riseRatio, holdRatio) match {
+      case (Some(r), _) if r > config.threshold && spacedOut =>
         val raised = math.min(config.ceiling, state.share + config.gain * r * (1.0 - state.share))
         State(share = math.max(state.share, raised), lastRiseEpoch = epoch, lastNotQuietEpoch = epoch)
 
-      case Some(r) if r > config.quiet =>
+      case (_, Some(r)) if r > config.quiet =>
         state.copy(lastNotQuietEpoch = epoch)
 
       case _ if epoch - state.lastNotQuietEpoch < config.quietEpochs =>
@@ -161,6 +174,7 @@ object KeyedAdmissionController {
       case _ =>
         state.copy(share = math.max(0.0, state.share - config.returnPerEpoch))
     }
+  }
 
   /** A rank in `[0, 1)` for a key, from its MurmurHash3. Callers with their own order of keys (for example a shard's
     * hash range) can pass that instead: any rank works as long as it is fixed per key.
@@ -177,8 +191,8 @@ object KeyedAdmissionController {
 
   def unsafe[F[_]: Sync](config: Config): F[KeyedAdmissionController[F]] =
     for {
-      now    <- Clock[F].realTime
-      window <- Ref.of[F, Window](Window.start(epoch = now.toMillis / config.epoch.toMillis))
+      now    <- Clock[F].monotonic
+      window <- Ref.of[F, Window](Window.start(epoch = now.toNanos / config.epoch.toNanos))
     } yield new Default[F](config = config, window = window)
 
   /** The epoch being counted, the complete epochs before it (newest first, at most `quietEpochs`), and the rule's
@@ -194,15 +208,16 @@ object KeyedAdmissionController {
     def roll(config: Config, to: Long): Window =
       if (to <= epoch) this
       else {
-        val keep = config.quietEpochs.toInt
-        // Beyond `epochsToReturn` empty epochs nothing is remembered and the share is zero, so skip ahead.
+        val keep = config.historyEpochs
+        // Beyond `epochsToReturn` empty epochs nothing is remembered and the share is zero, so skip ahead: the result
+        // is the same as rolling one epoch at a time.
         val (from, completed) =
           if (to - epoch > config.epochsToReturn) (to - config.epochsToReturn, Nil)
           else (epoch + 1, (current :: newestFirst).take(keep))
 
         val (history, advanced) =
           (from to to).foldLeft((completed, state)) { case ((counts, st), e) =>
-            val next = advance(config, st, e, KeyedAdmissionController.ratio(counts, config.minCalls))
+            val next = advance(config, st, e, counts)
             (if (e < to) (Counts.zero :: counts).take(keep) else counts, next)
           }
 
@@ -222,9 +237,10 @@ object KeyedAdmissionController {
 
   private final class Default[F[_]: Sync](config: Config, window: Ref[F, Window]) extends KeyedAdmissionController[F] {
 
-    private val epochMillis = config.epoch.toMillis
+    private val epochNanos = config.epoch.toNanos
 
-    private val currentEpoch: F[Long] = Clock[F].realTime.map(_.toMillis / epochMillis)
+    // Elapsed time, not wall time: a clock adjustment must neither freeze the epochs nor skip them.
+    private val currentEpoch: F[Long] = Clock[F].monotonic.map(_.toNanos / epochNanos)
 
     private val rolled: F[Window] =
       currentEpoch.flatMap { epoch =>

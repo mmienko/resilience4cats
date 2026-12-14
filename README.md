@@ -321,7 +321,7 @@ trait KeyedAdmissionController[F[_]] {
 
 It keeps a **share** of the key space and turns away the keys whose rank, fixed per key in `[0, 1)`
 (`KeyedAdmissionController.rankOf(key)`, or any order of your own), is below it. Once an epoch the share follows the
-failure ratio of admitted calls: above `threshold` it rises by `gain` times the ratio, at most every `spacingEpochs`
+failure ratio of admitted calls: above `threshold` in the outcomes since the last rise, it rises by `gain` times the ratio, at most every `spacingEpochs`
 and up to `ceiling`; above `quiet` it holds; after `quietEpochs` quiet epochs it returns `returnPerEpoch` of the key
 space an epoch.
 
@@ -344,7 +344,7 @@ KeyedAdmissionController[IO](KeyedAdmissionController.Config(threshold = 0.005, 
   }
 ```
 
-The rule is pure (`KeyedAdmissionController.advance` over `KeyedAdmissionController.ratio`), so instances that share
+The rule is pure (`KeyedAdmissionController.advance` over each epoch's `KeyedAdmissionController.Counts`), so instances that share
 their counts, for example through a shared store, can run it on the sum and apply one share everywhere.
 
 ## Circuit-Breaker

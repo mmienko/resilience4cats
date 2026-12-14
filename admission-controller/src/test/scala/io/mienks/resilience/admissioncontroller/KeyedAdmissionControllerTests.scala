@@ -120,6 +120,42 @@ class KeyedAdmissionControllerTests extends CatsEffectSuite {
     }
   }
 
+  test("rises again only on outcomes since the last rise, not twice on the same failures") {
+    run { controller =>
+      for {
+        raised <- epoch(controller, calls = 1000, failures = 200)
+        _      <- IO.sleep(config.epoch * 2)
+        later  <- controller.share
+      } yield {
+        assertShare(raised, 0.25)
+        // spacing has passed, but nothing was admitted since the rise: hold, don't rise on the old failures
+        assertShare(later, 0.25)
+      }
+    }
+  }
+
+  test("rolling over a gap at once gives the same share as rolling one epoch at a time") {
+    import KeyedAdmissionController.Window
+    val longQuiet = config.copy(quietEpochs = 24)
+    val start     =
+      (1 to 100).foldLeft(Window.start(0L))((w, i) => w.recorded(isFailure = i <= 20))
+    (1 to 120).foreach { gap =>
+      val atOnce   = start.roll(longQuiet, gap.toLong)
+      val oneByOne = (1 to gap).foldLeft(start)((w, e) => w.roll(longQuiet, e.toLong))
+      assertEqualsDouble(atOnce.state.share, oneByOne.state.share, 1e-9, s"gap $gap")
+    }
+  }
+
+  test("a sub-millisecond epoch works") {
+    TestControl
+      .executeEmbed(
+        KeyedAdmissionController[IO](config.copy(epoch = 500.microseconds)).flatMap { controller =>
+          controller.record(isFailure = true).replicateA_(200) *> IO.sleep(1.millisecond) *> controller.share
+        }
+      )
+      .map(share => assertShare(share, config.ceiling))
+  }
+
   test("returns to zero after a long idle period") {
     run { controller =>
       for {
@@ -171,7 +207,8 @@ class KeyedAdmissionControllerTests extends CatsEffectSuite {
       assertEquals(KeyedAdmissionController.ratio(counts, minCalls = 100), Some(10.0 / 150.0))
       assertEquals(KeyedAdmissionController.ratio(counts.take(1), minCalls = 100), None)
 
-      val raised = KeyedAdmissionController.advance(config, State.initial, epoch = 7, ratio = Some(0.2))
+      val raised =
+        KeyedAdmissionController.advance(config, State.initial, epoch = 7, newestFirst = List(Counts(1000, 200)))
       assertEqualsDouble(raised.share, 0.25, 1e-9)
       assertEquals(raised.lastRiseEpoch, 7L)
     }
