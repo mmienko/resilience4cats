@@ -20,6 +20,7 @@ object GenerateCharts extends IOApp {
   private val Components: List[Component] = List(
     adaptiveratelimiter.Simulation.component,
     admissioncontroller.Simulation.component,
+    keyedadmissioncontroller.Simulation.component,
     ratelimiter.Simulation.component,
     circuitbreaker.Simulation.component
   )

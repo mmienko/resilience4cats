@@ -1,8 +1,8 @@
 # Charts
 
 Behavior charts for the [`adaptive-rate-limiter`](../adaptive-rate-limiter), the
-[`admission-controller`](../admission-controller), the [`rate-limiter`](../rate-limiter), and the
-[`circuit-breaker`](../circuit-breaker). This module drives each component through a set of scripted scenarios,
+[`admission-controller`](../admission-controller) (probabilistic and keyed), the [`rate-limiter`](../rate-limiter),
+and the [`circuit-breaker`](../circuit-breaker). This module drives each component through a set of scripted scenarios,
 exports the resulting timeseries as CSV, and renders them to PNG with matplotlib. The images are what you see embedded
 in the project documentation.
 
@@ -22,7 +22,8 @@ sbt "charts/run [component ...]"                                   # 1. simulate
 .venv/bin/python charts/scripts/charts.py promote [component ...]  # 4. publish: mirror staging into docs/
 ```
 
-The components are `adaptive-rate-limiter`, `admission-controller`, `rate-limiter`, and `circuit-breaker`; every
+The components are `adaptive-rate-limiter`, `admission-controller`, `keyed-admission-controller`, `rate-limiter`, and
+`circuit-breaker`; every
 command defaults to all of them (or, after the first step, to all of those with staged data).
 
 The staging dir, `charts/target/staging/`, mirrors the layout of `docs/` (and like any `target/` it is ignored by git
@@ -241,6 +242,41 @@ The same four-level staircase as [slow-degradation](#slow-degradation), but at `
 so the controller begins shedding one step earlier. A direct, visual read of how `k` sets the tolerance threshold.
 
 ![slow-degradation-k1.5](../docs/images/admission-controller/slow-degradation-k1.5.png)
+
+## Keyed admission controller
+
+`KeyedAdmissionController` turns away whole keys instead of random calls, so that a key whose calls go to a fallback
+stays there rather than bouncing between the backend and the fallback. These charts run 100 keyed clients, each a key
+with a fixed rank, offering ~800 rps in all through the controller to the same simulated backend. A call admitted above
+the hard ceiling fails; a call the controller turns away goes to a fallback and, for the keyed controller, is not
+recorded. Each [scenario](src/main/scala/io/mienks/resilience/charts/keyedadmissioncontroller/Scenario.scala) uses
+100 ms epochs, so a run takes seconds.
+
+Each chart plots the same rates as the admission controller charts on the left axis. On the right axis, in `[0, 1]`:
+what the controller **turns away** (the keyed controller's share of the key space, or the probabilistic controller's
+rejection probability), the **failure ratio** of admitted calls (dotted), and the **keys bounced**: the fraction of the
+keys that switched between the backend and the fallback more than once in the last second. A key that moves once and
+stays is not bouncing.
+
+### overload-and-recovery
+Capacity drops below the offered load, then recovers. The turned-away share rises in spaced steps until the failures
+stop, holds through the quiet period, and returns gradually. The admitted rate settles at the capacity, so few
+admitted calls fail, and almost no key bounces.
+
+![overload-and-recovery](../docs/images/keyed-admission-controller/overload-and-recovery.png)
+
+### flapping-capacity
+Capacity flaps between degraded and healthy every 750 ms. The share does not follow each dip: it rises on failures
+since its last rise, holds while failures keep coming back, and returns once capacity stays healthy.
+
+![flapping-capacity](../docs/images/keyed-admission-controller/flapping-capacity.png)
+
+### probabilistic-comparison
+The same overload and recovery through `AdmissionController` (`k = 2`). It turns away calls at random, so while it
+sheds most keys bounce between the backend and the fallback, and it admits about twice the capacity, so many admitted
+calls still fail.
+
+![probabilistic-comparison](../docs/images/keyed-admission-controller/probabilistic-comparison.png)
 
 ## Rate limiter
 

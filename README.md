@@ -347,6 +347,23 @@ KeyedAdmissionController[IO](KeyedAdmissionController.Config(threshold = 0.005, 
 The rule is pure (`KeyedAdmissionController.advance` over each epoch's `KeyedAdmissionController.Counts`), so instances that share
 their counts, for example through a shared store, can run it on the sum and apply one share everywhere.
 
+#### Behavior
+Driven through the same simulated backend as the probabilistic controller, with 100 keyed clients (see
+[`charts`](charts/README.md#keyed-admission-controller)). Under overload the share rises until the failures stop, so the
+admitted rate settles at the backend's capacity, then holds and returns gradually; keys move whole, and almost none
+bounces between the backend and the fallback:
+
+![overload-and-recovery](docs/images/keyed-admission-controller/overload-and-recovery.png)
+
+When capacity flaps, the share holds instead of following each dip:
+
+![flapping-capacity](docs/images/keyed-admission-controller/flapping-capacity.png)
+
+The probabilistic `AdmissionController` on the same overload, for comparison: random rejections bounce most keys
+between the two paths, and with `k = 2` it admits about twice the capacity:
+
+![probabilistic-comparison](docs/images/keyed-admission-controller/probabilistic-comparison.png)
+
 ## Circuit-Breaker
 The `circuit-breaker` models a concurrent state machine used to provide stability and prevent cascading failures in
 distributed systems. 
